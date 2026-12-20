@@ -1,15 +1,20 @@
 """StudyBuddy AI - Streamlit app that turns lecture notes into a summary,
-flashcards or a quiz using a Large Language Model (Google Gemini)."""
+flashcards or a quiz using a Large Language Model served by Groq."""
 import json
 import os
+import time
 
 import streamlit as st
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
+import groq
+from groq import Groq
 
 load_dotenv(override=True)  # .env wins over stale system variables
-MODEL = os.getenv("MODEL", "gemini-2.5-flash")
+MODEL = os.getenv("MODEL", "openai/gpt-oss-120b")
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "").strip()  # used if MODEL is busy
+
+# Rate limit (429), server errors (5xx), timeouts: worth trying another model.
+BUSY_ERRORS = (groq.RateLimitError, groq.InternalServerError, groq.APIConnectionError)
 
 SYSTEM = (
     "You are a helpful university tutor. Use ONLY the notes provided by the "
@@ -44,22 +49,40 @@ def parse_json(text: str) -> dict:
     return json.loads(text)
 
 
-def generate(mode: str, notes: str) -> dict:
-    key = os.getenv("GEMINI_API_KEY", "")
-    # Default: Gemini Developer API (Google AI Studio keys, which may start with "AQ.").
-    # Set USE_VERTEX=true only for a Vertex AI project that has billing enabled.
-    use_vertex = os.getenv("USE_VERTEX", "").strip().lower() == "true"
-    client = genai.Client(vertexai=True, api_key=key) if use_vertex else genai.Client(api_key=key)
-    resp = client.models.generate_content(
-        model=MODEL,
-        contents=f"{PROMPTS[mode]}\n\nNOTES:\n{notes[:12000]}",
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM,
-            response_mime_type="application/json",  # forces JSON output
-            max_output_tokens=2000,
-        ),
+@st.cache_resource
+def get_client() -> Groq:
+    """Create the Groq client once and reuse it on every request.
+    The SDK itself retries rate-limit and server errors with a short back-off."""
+    return Groq(api_key=os.getenv("GROQ_API_KEY", ""), max_retries=3, timeout=60)
+
+
+def call_model(model: str, contents: str) -> str:
+    extra = {}
+    if model.startswith("openai/gpt-oss"):
+        extra["reasoning_effort"] = "low"  # short hidden reasoning = faster answers
+    resp = get_client().chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": SYSTEM},
+                  {"role": "user", "content": contents}],
+        response_format={"type": "json_object"},  # forces valid JSON output
+        max_completion_tokens=3000,  # includes the model's reasoning tokens
+        temperature=0.3,  # low = more consistent, fewer made-up details
+        **extra,
     )
-    return parse_json(resp.text)
+    return resp.choices[0].message.content
+
+
+def generate(mode: str, notes: str) -> tuple[dict, str]:
+    """Returns (parsed JSON, name of the model that answered).
+    If MODEL is rate-limited or down, tries FALLBACK_MODEL (limits are per model)."""
+    contents = f"{PROMPTS[mode]}\n\nNOTES:\n{notes[:12000]}"
+    models = [MODEL] + ([FALLBACK_MODEL] if FALLBACK_MODEL and FALLBACK_MODEL != MODEL else [])
+    for i, model in enumerate(models):
+        try:
+            return parse_json(call_model(model, contents)), model
+        except BUSY_ERRORS:
+            if i == len(models) - 1:
+                raise
 
 
 def show_summary(r: dict):
@@ -116,8 +139,8 @@ st.title("📚 StudyBuddy AI")
 st.write("Paste lecture notes or a textbook passage. An LLM turns it into a "
          "summary, flashcards or a quiz.")
 
-if not os.getenv("GEMINI_API_KEY"):
-    st.error("GEMINI_API_KEY is missing. Add it to a .env file (see README) and restart.")
+if not os.getenv("GROQ_API_KEY"):
+    st.error("GROQ_API_KEY is missing. Add it to a .env file (see README) and restart.")
     st.stop()
 
 st.text_area("Your notes", key="notes", height=200,
@@ -132,18 +155,27 @@ if st.button("Generate", type="primary"):
     else:
         with st.spinner("Thinking..."):
             try:
-                st.session_state.result = generate(mode, notes)
+                t0 = time.perf_counter()
+                st.session_state.result, used = generate(mode, notes)
+                st.session_state.result_info = (used, time.perf_counter() - t0)
                 st.session_state.result_mode = mode
                 st.session_state.card_i, st.session_state.card_flip = 0, False
                 for k in [k for k in st.session_state if str(k).startswith("quiz_")]:
                     del st.session_state[k]
             except json.JSONDecodeError:
                 st.error("The model returned an unexpected format. Try again.")
-            except Exception as e:  # network, auth, rate limit...
+            except BUSY_ERRORS:
+                st.error("The AI service is busy or rate-limited. Please try again in a minute.")
+            except groq.AuthenticationError:
+                st.error("GROQ_API_KEY was rejected. Check the key in your .env file.")
+            except Exception as e:  # network, auth...
                 st.error(f"AI request failed: {e}")
 
 result = st.session_state.get("result")
 if result:
+    used, secs = st.session_state.get("result_info", (MODEL, 0.0))
+    st.caption(f"Generated by {used} in {secs:.1f} s"
+               + (" (backup model)" if used != MODEL else ""))
     shown = st.session_state.result_mode
     if shown == "Summary":
         show_summary(result)
